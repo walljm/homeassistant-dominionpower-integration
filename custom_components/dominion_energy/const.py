@@ -73,6 +73,10 @@ GIGYA_HEADERS = {
 
 # Update intervals (in seconds)
 SCAN_INTERVAL = 43200  # 12 hours - Dominion updates data once daily
+# Dominion invalidates a refresh-token chain that sits idle for roughly an
+# hour. Data polling alone (every 12 hours) is far too infrequent to keep
+# the session alive, so refresh the token on a short cadence in between.
+SESSION_KEEPALIVE_INTERVAL = 600  # 10 minutes
 
 # Sensor types
 SENSOR_GRID_CONSUMPTION = "grid_consumption"

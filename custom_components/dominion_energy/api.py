@@ -564,6 +564,16 @@ class DominionEnergyApi:
         
         return False
 
+    async def refresh_session(self) -> bool:
+        """Refresh the access token to keep the server-side session alive.
+
+        Public wrapper used by the coordinator's keep-alive. A successful
+        refresh also persists the rotated tokens to the seed file.
+        """
+        if not self._refresh_token:
+            return False
+        return await self._refresh_access_token()
+
     async def _ensure_token_valid(self) -> None:
         """Ensure the access token is valid, refreshing if needed."""
         if self._token_expires and time.time() > self._token_expires:
