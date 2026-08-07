@@ -12,6 +12,14 @@ from typing import Any, Callable
 
 import aiohttp
 
+# Must be imported before anything imports seleniumwire: provides the
+# blinker._saferef module that blinker >= 1.6 removed (see that file's
+# docstring). No-op on older blinker.
+try:
+    from . import blinker_saferef_compat  # noqa: F401
+except ImportError:
+    import blinker_saferef_compat  # noqa: F401
+
 # Support both relative imports (when used as HA integration) and absolute imports (for testing)
 try:
     from .const import (
