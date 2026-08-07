@@ -82,3 +82,4 @@ Thumbs.db
 secrets.yaml
 *.pem
 *.key
+dominion_energy_session.json

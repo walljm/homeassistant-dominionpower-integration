@@ -92,6 +92,25 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
                 data=new_data,
             )
 
+    async def async_session_keepalive(self, _now=None) -> None:
+        """Keep the Dominion session alive between data polls.
+
+        Dominion invalidates a refresh-token chain that has been idle for
+        roughly an hour, while data polling only happens every 12 hours —
+        without this, every scheduled poll (and any restart in between)
+        finds an already-dead session and has to fall back to full
+        browser authentication, which browserless hosts cannot do. A
+        token refresh is a single lightweight POST.
+        """
+        api = self._api
+        if api is None or not api.is_authenticated():
+            return
+        try:
+            if await api.refresh_session():
+                await self._save_session()
+        except Exception as err:  # never let a keep-alive raise
+            _LOGGER.debug("Session keep-alive refresh failed: %s", err)
+
     async def _async_update_data(self) -> DominionEnergyData:
         """Fetch data from Dominion Energy API."""
         try:

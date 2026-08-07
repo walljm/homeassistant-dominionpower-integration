@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -187,6 +188,7 @@ class DominionEnergyApi:
         self._tfa_choice_callback: TfaChoiceCallback | None = None
         self._customer_number: str | None = None  # Business partner number
         self._contract: str | None = None  # Contract number for weather data
+        self._last_saved_session: dict[str, Any] | None = None
 
     def get_session_data(self) -> dict[str, Any]:
         """Get session data for persistence.
@@ -235,6 +237,47 @@ class DominionEnergyApi:
             return True
             
         return False
+
+    _SEED_SESSION_FILE = os.environ.get(
+        "DOMINION_SEED_FILE", "/config/dominion_energy_session.json"
+    )
+
+    def _load_seed_session(self) -> dict[str, Any] | None:
+        """Load session data from the seed file, if present and readable."""
+        try:
+            with open(self._SEED_SESSION_FILE) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def _save_seed_session(self) -> None:
+        """Rewrite the seed file with current (rotated) session data.
+
+        Called after every successful token refresh: the refresh endpoint
+        rotates the refresh token, so any copy on disk goes stale the moment
+        a refresh succeeds. Keeping the seed file current is what lets the
+        integration survive a Home Assistant restart on hosts that cannot
+        run a browser to re-authenticate from scratch.
+        """
+        data = self.get_session_data()
+        # Compare only the fields that matter for restart survival: the
+        # short-lived access token and its expiry churn on every refresh,
+        # and rewriting the file for those alone would wear flash storage
+        # for nothing (the restore path refreshes immediately anyway).
+        stable = {
+            k: data.get(k)
+            for k in ("uuid", "refresh_token", "cookies", "customer_number", "contract")
+        }
+        if stable == self._last_saved_session:
+            return
+        try:
+            tmp_path = f"{self._SEED_SESSION_FILE}.tmp"
+            with open(tmp_path, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp_path, self._SEED_SESSION_FILE)
+            self._last_saved_session = stable
+        except OSError as err:
+            _LOGGER.warning("Could not update seed session file: %s", err)
 
     def is_authenticated(self) -> bool:
         """Check if we have valid authentication data."""
@@ -302,7 +345,30 @@ class DominionEnergyApi:
                 return True
             else:
                 _LOGGER.warning("Refresh token failed, falling back to full authentication")
-        
+
+        # Option 1.5: Seed session file from an out-of-band login (e.g.
+        # test_api.py run on a machine that can run Chrome). Lets the
+        # integration authenticate on hosts that cannot run a browser,
+        # such as the musl-based HAOS/Container core image, where the
+        # glibc chromedriver binaries can never execute.
+        if not force_full_auth:
+            loop = asyncio.get_running_loop()
+            seed = await loop.run_in_executor(None, self._load_seed_session)
+            # Validate before restoring: restore_session_data() overwrites
+            # the in-memory fields even on partial data, and a malformed
+            # seed must not wipe a still-usable in-memory session.
+            if (
+                isinstance(seed, dict)
+                and seed.get("uuid")
+                and seed.get("refresh_token")
+                and self.restore_session_data(seed)
+            ):
+                _LOGGER.info("Attempting authentication via seed session file...")
+                if await self._refresh_access_token():
+                    _LOGGER.info("Successfully authenticated via seed session file")
+                    return True
+                _LOGGER.warning("Seed session file did not work, continuing to full authentication")
+
         # Option 2: Full authentication with Selenium (may require TFA on first login)
         _LOGGER.info("Performing full authentication...")
         
@@ -477,7 +543,15 @@ class DominionEnergyApi:
                                 
                             if new_refresh_token:
                                 self._refresh_token = new_refresh_token
-                                
+
+                            # The refresh endpoint rotates the refresh token,
+                            # so persist the new one immediately — a restart
+                            # that comes back with a stale token cannot
+                            # recover on hosts with no browser for full auth.
+                            await asyncio.get_running_loop().run_in_executor(
+                                None, self._save_seed_session
+                            )
+
                             return True
                         else:
                             _LOGGER.error("Token refresh failed: %s", data.get("status", {}).get("message"))
@@ -489,6 +563,16 @@ class DominionEnergyApi:
             _LOGGER.error("Token refresh failed: %s", e)
         
         return False
+
+    async def refresh_session(self) -> bool:
+        """Refresh the access token to keep the server-side session alive.
+
+        Public wrapper used by the coordinator's keep-alive. A successful
+        refresh also persists the rotated tokens to the seed file.
+        """
+        if not self._refresh_token:
+            return False
+        return await self._refresh_access_token()
 
     async def _ensure_token_valid(self) -> None:
         """Ensure the access token is valid, refreshing if needed."""
@@ -618,6 +702,18 @@ class DominionEnergyApi:
             _LOGGER.error("No auth data found after authentication")
             return None
 
+        except FileNotFoundError as err:
+            # chromedriver/Chrome is not runnable on this host (e.g. the
+            # HAOS core container is musl-based; Google's binaries need
+            # glibc). Full authentication can only happen out-of-band.
+            msg = (
+                "this host cannot run Chrome, and the saved session is no "
+                f"longer valid. Regenerate {self._SEED_SESSION_FILE} "
+                "by running test_api.py on a machine with a browser, then "
+                "reload the integration"
+            )
+            _LOGGER.error("Selenium authentication unavailable: %s (%s)", msg, err)
+            raise DominionEnergyAuthError(f"Authentication failed: {msg}")
         except Exception as err:
             _LOGGER.error("Selenium authentication failed: %s", err)
             raise DominionEnergyAuthError(f"Authentication failed: {err}")
