@@ -260,14 +260,22 @@ class DominionEnergyApi:
         run a browser to re-authenticate from scratch.
         """
         data = self.get_session_data()
-        if data == self._last_saved_session:
+        # Compare only the fields that matter for restart survival: the
+        # short-lived access token and its expiry churn on every refresh,
+        # and rewriting the file for those alone would wear flash storage
+        # for nothing (the restore path refreshes immediately anyway).
+        stable = {
+            k: data.get(k)
+            for k in ("uuid", "refresh_token", "cookies", "customer_number", "contract")
+        }
+        if stable == self._last_saved_session:
             return
         try:
             tmp_path = f"{self._SEED_SESSION_FILE}.tmp"
             with open(tmp_path, "w") as f:
                 json.dump(data, f)
             os.replace(tmp_path, self._SEED_SESSION_FILE)
-            self._last_saved_session = data
+            self._last_saved_session = stable
         except OSError as err:
             _LOGGER.warning("Could not update seed session file: %s", err)
 
@@ -346,7 +354,15 @@ class DominionEnergyApi:
         if not force_full_auth:
             loop = asyncio.get_running_loop()
             seed = await loop.run_in_executor(None, self._load_seed_session)
-            if seed and self.restore_session_data(seed):
+            # Validate before restoring: restore_session_data() overwrites
+            # the in-memory fields even on partial data, and a malformed
+            # seed must not wipe a still-usable in-memory session.
+            if (
+                isinstance(seed, dict)
+                and seed.get("uuid")
+                and seed.get("refresh_token")
+                and self.restore_session_data(seed)
+            ):
                 _LOGGER.info("Attempting authentication via seed session file...")
                 if await self._refresh_access_token():
                     _LOGGER.info("Successfully authenticated via seed session file")
@@ -682,7 +698,7 @@ class DominionEnergyApi:
             # glibc). Full authentication can only happen out-of-band.
             msg = (
                 "this host cannot run Chrome, and the saved session is no "
-                "longer valid. Regenerate /config/dominion_energy_session.json "
+                f"longer valid. Regenerate {self._SEED_SESSION_FILE} "
                 "by running test_api.py on a machine with a browser, then "
                 "reload the integration"
             )
