@@ -25,8 +25,12 @@ def _install() -> None:
         import blinker._saferef  # noqa: F401
 
         return  # Real module exists (blinker < 1.6); nothing to do.
-    except ImportError:
-        pass
+    except ModuleNotFoundError as err:
+        # Only shim the module blinker >= 1.6 removed. Anything else —
+        # blinker itself missing, or an import failure inside a real
+        # _saferef — should surface loudly, not be papered over.
+        if err.name != "blinker._saferef":
+            raise
 
     import blinker
 
@@ -115,7 +119,18 @@ def _install_pkg_resources() -> None:
     except ImportError:
         pass
 
-    from packaging.version import parse as parse_version
+    try:
+        from packaging.version import parse as parse_version
+    except ImportError:
+        # Last-resort comparator so this shim adds no hard dependency:
+        # numeric-tuple ordering is enough for the simple X.Y.Z version
+        # checks seleniumwire's vendored kaitaistruct performs.
+        def parse_version(version):
+            parts = []
+            for part in str(version).split("."):
+                digits = "".join(ch for ch in part if ch.isdigit())
+                parts.append(int(digits) if digits else 0)
+            return tuple(parts)
 
     mod = types.ModuleType("pkg_resources")
     mod.__doc__ = "Minimal pkg_resources stand-in (parse_version only)."
